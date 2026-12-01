@@ -412,6 +412,7 @@ done:
     return ok;
 }
 
+#ifndef XBOX_GX_PORTABLE   /* Win32 only: the portable build has no D3D12 backend */
 /* dxil.dll signs Direct3D 12 shaders; without it next to the exe (or with a
  * different version than dxcompiler.dll) every pipeline is refused. */
 static int gx_dxil_present(char *why, size_t n)
@@ -427,6 +428,7 @@ static int gx_dxil_present(char *why, size_t n)
     }
     return 1;
 }
+#endif
 
 static int gx_sdl_init(int backend)
 {
