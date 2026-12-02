@@ -49,6 +49,7 @@ extern void SDL_RestoreGPUCommandBufferD3D12(SDL_GPUCommandBuffer *commandBuffer
 #ifdef _MSC_VER
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "version.lib")
 #endif
 
 int g_gx_sg;
@@ -413,6 +414,41 @@ done:
 }
 
 #ifndef XBOX_GX_PORTABLE   /* Win32 only: the portable build has no D3D12 backend */
+/* The Direct3D 12 runtime a player has is the one their Windows build shipped
+ * with, not the one their graphics card was tested against: a stale
+ * D3D12Core refuses work a new card's driver would take (root signatures on
+ * RDNA 4, reported on a Radeon RX 9070). The DirectX Agility SDK is the
+ * supported answer -- the game carries its own D3D12Core.dll in D3D12\ and
+ * SDL builds the device from it (a device factory, SDL_gpu_d3d12.c). The
+ * version asked for has to be the one inside the DLL, so it is read out of
+ * the file instead of written down here: a newer D3D12Core dropped into that
+ * folder is then used as it is. Nothing on the system is installed or
+ * changed, and with the folder missing, the file unreadable or the redist
+ * refused the game falls back to the Windows runtime exactly as before.
+ * RECOMP_D3D12_SDK=0 turns it off, RECOMP_D3D12_SDK=<n> forces a version. */
+static int gx_agility_sdk_version(void)
+{
+    static const char rel[] = "\\D3D12\\D3D12Core.dll";
+    char path[MAX_PATH], *slash;
+    VS_FIXEDFILEINFO *ffi = NULL;
+    DWORD n, sz;
+    void *buf;
+    UINT len = 0;
+    int v = 0;
+    const char *e = getenv("RECOMP_D3D12_SDK");
+    if (e && *e) return atoi(e);                        /* 0 = off */
+    n = GetModuleFileNameA(NULL, path, sizeof path);
+    if (!n || n >= sizeof path || !(slash = strrchr(path, '\\'))) return 0;
+    if ((size_t)(slash - path) + sizeof rel > sizeof path) return 0;
+    memcpy(slash, rel, sizeof rel);
+    if (!(sz = GetFileVersionInfoSizeA(path, NULL)) || !(buf = malloc(sz))) return 0;
+    if (GetFileVersionInfoA(path, 0, sz, buf) &&
+        VerQueryValueA(buf, "\\", (void **)&ffi, &len) && ffi && len >= sizeof *ffi)
+        v = (int)(ffi->dwFileVersionMS & 0xFFFFu);      /* 1.620.2 -> 620 */
+    free(buf);
+    return v;
+}
+
 /* dxil.dll signs Direct3D 12 shaders; without it next to the exe (or with a
  * different version than dxcompiler.dll) every pipeline is refused. */
 static int gx_dxil_present(char *why, size_t n)
@@ -479,6 +515,16 @@ static int gx_sdl_init(int backend)
                                            : SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
     SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, getenv("RECOMP_GPU_DEBUG") != NULL);
     SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, false);
+#ifndef XBOX_GX_PORTABLE
+    if (backend == 2) {
+        int sdk = gx_agility_sdk_version();
+        if (sdk > 0) {
+            SDL_SetNumberProperty(p, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_VERSION_NUMBER, sdk);
+            SDL_SetStringProperty(p, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_PATH_STRING, ".\\D3D12\\");
+            fprintf(stderr, "  [GX] asking for the game's own Direct3D 12 runtime (Agility SDK %d)\n", sdk);
+        }
+    }
+#endif
     G.dev = SDL_CreateGPUDeviceWithProperties(p);
     SDL_DestroyProperties(p);
     if (!G.dev) {
@@ -519,6 +565,17 @@ static int gx_sdl_init(int backend)
         snprintf(g_gx_gpu_desc, sizeof g_gx_gpu_desc, "%s | %s %s | %s", nm ? nm : "?", dn ? dn : "", dv ? dv : "", info);
         fprintf(stderr, "[GPU] %s\n", g_gx_gpu_desc);
     }
+#ifndef XBOX_GX_PORTABLE
+    {   /* which Direct3D 12 runtime the device ended up on: the game's copy or
+         * the one in Windows. A player's log then answers it without asking. */
+        HMODULE m = GetModuleHandleA("D3D12Core.dll");
+        char core[MAX_PATH];
+        if (m && GetModuleFileNameA(m, core, sizeof core))
+            fprintf(stderr, "  [GX] D3D12Core: %s\n", core);
+        else if (backend == 2)
+            fprintf(stderr, "  [GX] D3D12Core: the Windows runtime (the game's copy was not loaded)\n");
+    }
+#endif
     return 1;
 }
 
