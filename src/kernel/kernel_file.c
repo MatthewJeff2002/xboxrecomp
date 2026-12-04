@@ -57,6 +57,36 @@ static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 #define XBOX_BYTES_PER_SECTOR       512u
 #define XBOX_SECTORS_PER_CLUSTER    32u      /* 512 * 32 = 16384 */
 
+/* The largest byte count a title may be told is free.
+ *
+ * Xbox titles were written for an 8 GB disk and do their own arithmetic on
+ * what the kernel answers here. NFL 2K5's own boot check keeps the block
+ * count as a signed 32-bit int, which is good to 32 TB, but code linked into
+ * the title alongside it (CRI's cvFsGetFreeSize, XAPI helpers) works in
+ * 32-bit *bytes*; a volume with more than 2 GB free overflows those.
+ * docs/SAVES-UNLIMITED-20261021.md has the full map of the checks.
+ *
+ * Keeping the figure under 2^31 bytes keeps every one of them in range, and
+ * no player can tell: 2 GB is 131,071 blocks, the game shows anything above
+ * 50,000 as "50000+", and its largest save is about 100 blocks. Below 2 GB
+ * the real figure is passed through, so a genuinely full disk still warns.
+ *
+ * Note the fallback used when the host cannot answer is this cap as well.
+ * It used to be 8 GB, which is itself past 2^31. */
+#define XBOX_FREE_BYTES_MAX 0x7FFFC000ull   /* 2 GB - one 16 KB cluster */
+#define XBOX_CLUSTER_BYTES \
+    ((unsigned long long)XBOX_BYTES_PER_SECTOR * XBOX_SECTORS_PER_CLUSTER)
+
+/* Both backends have to apply that cap. Only the Win32 one did, which is why
+ * saving worked on PC and reported no free blocks at all on Android. */
+static void xbox_clamp_volume_bytes(unsigned long long *free_b,
+                                    unsigned long long *total_b)
+{
+    if (*free_b  > XBOX_FREE_BYTES_MAX) *free_b  = XBOX_FREE_BYTES_MAX;
+    if (*total_b > XBOX_FREE_BYTES_MAX) *total_b = XBOX_FREE_BYTES_MAX;
+    if (*total_b < *free_b)             *total_b = *free_b;   /* free <= total */
+}
+
 /* ======================================================================== */
 /* Shared by both backends. kernel_bridge.c calls xbox_LastFileError()
  * unconditionally, so defining it only under _WIN32 leaves every POSIX link
@@ -765,17 +795,9 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
  * the working directory (NFL2K5_ROOT). The working directory is only the
  * fallback.
  *
- * Clamped to XBOX_FREE_BYTES_MAX. Xbox titles were written for an 8 GB disk
- * and do their own arithmetic on the result: NFL 2K5 divides the 64-bit byte
- * count by its 16 KB block and then keeps only the low 32 bits as a signed
- * int, and other code linked into titles (CRI's cvFsGetFreeSize, dashboard
- * helpers) works in 32-bit bytes. Keeping the byte count below 2^31 is safe
- * for every one of those, and 2 GB is still 131,071 blocks -- the game shows
- * anything over 50,000 as "50000+ blocks" and its largest save is ~100.
+ * Clamped to XBOX_FREE_BYTES_MAX, for the reasons given where it is defined.
  *
  * RECOMP_FREE_SPACE_MB=<n> overrides the host value (testing a full disk). */
-#include <stdlib.h>   /* getenv, strtoul */
-#define XBOX_FREE_BYTES_MAX 0x7FFFC000ull   /* 2 GB - one 16 KB cluster */
 static BOOL host_volume_space(HANDLE h, ULONGLONG *free_out, ULONGLONG *total_out)
 {
     ULARGE_INTEGER avail, total, total_free;
@@ -803,14 +825,17 @@ static BOOL host_volume_space(HANDLE h, ULONGLONG *free_out, ULONGLONG *total_ou
         return FALSE;
     *free_out = avail.QuadPart;
     *total_out = total.QuadPart;
-    if (fake && *fake)
-        *free_out = (ULONGLONG)strtoul(fake, NULL, 10) * 1024ull * 1024ull;
-    if (*free_out > XBOX_FREE_BYTES_MAX)
-        *free_out = XBOX_FREE_BYTES_MAX;
-    if (*total_out > XBOX_FREE_BYTES_MAX)
-        *total_out = XBOX_FREE_BYTES_MAX;
-    if (*total_out < *free_out)
-        *total_out = *free_out;
+    xbox_clamp_volume_bytes(free_out, total_out);
+    /* The override is applied after the clamp, deliberately: it is the only
+     * way to put a modern volume's free space in front of the title on a
+     * machine whose own disk the clamp already covers, which is how the
+     * Android "0 blocks available" report was reproduced and then confirmed
+     * fixed. RECOMP_FREE_SPACE_MB=65536 reports 64 GB free and the save
+     * screen offers 0 blocks; unset, it offers 131,071. */
+    if (fake && *fake) {
+        *free_out = (ULONGLONG)strtoull(fake, NULL, 10) * 1024ull * 1024ull;
+        if (*total_out < *free_out) *total_out = *free_out;
+    }
     return TRUE;
 }
 
@@ -1487,20 +1512,47 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             PXBOX_FILE_FS_SIZE_INFORMATION info = (PXBOX_FILE_FS_SIZE_INFORMATION)FsInformation;
             struct statvfs vfs;
             int fd = w32_handle_fd(FileHandle);
+            const char *fake = getenv("RECOMP_FREE_SPACE_MB");
+            /* the cap, not the host's figure, when there is nothing to ask:
+             * the old fallback of 524,288 clusters is 8 GB, and 8 GB of bytes
+             * is exactly two full 32-bit wraps -- it came out as zero free. */
+            unsigned long long total = XBOX_FREE_BYTES_MAX;
+            unsigned long long avail = XBOX_FREE_BYTES_MAX;
+            int reported = 0;
+            static int logged;
             /* Xbox geometry, not the host's -- see the note on
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
-            if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
-                ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
-                ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
-                ULONGLONG avail = (ULONGLONG)vfs.f_bavail * vfs.f_frsize;
-                info->TotalAllocationUnits.QuadPart = total / cs;
-                info->AvailableAllocationUnits.QuadPart = avail / cs;
-            } else {
-                info->TotalAllocationUnits.QuadPart = 1048576;
-                info->AvailableAllocationUnits.QuadPart = 524288;
+            /* fstatvfs can succeed and still describe nothing: Android's
+             * emulated storage is a FUSE mount, and on several versions it
+             * answers for /sdcard with zeroed block counts. Zero free bytes
+             * is zero free blocks, and the title then says there are no
+             * blocks available on a phone with tens of GB spare -- so a
+             * reply with no block size or no blocks in it is treated as no
+             * reply at all, exactly as a failed query is. A real total with
+             * nothing available is a full disk, which the title should warn
+             * about, so that case is passed through. */
+            if (fd >= 0 && fstatvfs(fd, &vfs) == 0 &&
+                vfs.f_frsize > 0 && vfs.f_blocks > 0) {
+                total = (unsigned long long)vfs.f_blocks * vfs.f_frsize;
+                avail = (unsigned long long)vfs.f_bavail * vfs.f_frsize;
+                reported = 1;
             }
+            xbox_clamp_volume_bytes(&avail, &total);
+            /* after the clamp, deliberately -- see the Win32 backend */
+            if (fake && *fake) {
+                avail = strtoull(fake, NULL, 10) * 1024ull * 1024ull;
+                if (total < avail) total = avail;
+            }
+            if (logged++ < 4) {
+                fprintf(stderr, "  [FILE] volume free space: %llu MB (%llu blocks), from %s\n",
+                        avail >> 20, avail / XBOX_CLUSTER_BYTES,
+                        reported ? "the filesystem" : "the fallback (it described no volume)");
+                fflush(stderr);
+            }
+            info->TotalAllocationUnits.QuadPart = (LONGLONG)(total / XBOX_CLUSTER_BYTES);
+            info->AvailableAllocationUnits.QuadPart = (LONGLONG)(avail / XBOX_CLUSTER_BYTES);
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_FS_SIZE_INFORMATION);
             return STATUS_SUCCESS;

@@ -2951,6 +2951,31 @@ int gx_present_trouble(char *why, size_t n)
 }
 
 void gx_present_trouble_reset(void) { InterlockedExchange(&s_no_frame, 0); }
+
+/* Pipelines the driver refused while it made others.
+ *
+ * Those draws are dropped, so something is missing from the picture, and
+ * nothing tells anybody: gx_present_trouble above only speaks up when
+ * *every* pipeline is refused, the per-pipeline lines stop after the first
+ * eight, and the periodic "pipelines:" line is one number among twenty. A
+ * driver that takes most of what we build and refuses a few shapes of it
+ * therefore looks, in a log, exactly like a driver that is fine -- which is
+ * how "Direct3D 12 is still not working properly" arrives with a clean
+ * start-up log behind it.
+ *
+ * Reported, never worked around: which renderer to use is the player's
+ * choice, and most of the picture is still there. */
+int gx_pipes_refused(long *made, long *refused)
+{
+    long bad = (long)(g_gx_pipe_failed + g_gx_pipe_async_failed);
+    long ok  = (long)g_gx_pipe_made;
+    /* tests: a refusal to order, since no driver here refuses anything */
+    const char *t = getenv("NFL2K5_TEST_GX_REFUSED");
+    if (t && *t) { bad = atoi(t); if (ok <= 0) ok = 1; }
+    if (made)    *made    = ok;
+    if (refused) *refused = bad;
+    return bad > 0 && ok > 0;
+}
 /* The last frames, for the crash report: what the renderer was doing just
  * before (new pipelines, failures, held frames, slow frames). */
 typedef struct { LONG frame, draws, made, failed, skipped, inflight, held; uint32_t ms10; } GxFrameRec;

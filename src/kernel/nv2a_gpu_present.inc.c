@@ -34,6 +34,7 @@ extern char g_gx_fallback_reason[256];                  /* gx/gx_sdl.c */
 extern volatile long g_gx_presented_frames;
 int gx_present_trouble(char *why, size_t n);
 void gx_present_trouble_reset(void);
+int gx_pipes_refused(long *made, long *refused);        /* gx/gx_sdl.c */
 #endif
 static int pr_exclusive_state(void)
 {
@@ -2022,6 +2023,25 @@ static void pr_gx_watchdog(void)
     }
     if (!g_gx_sg)
         return;
+    {   /* Some pipelines refused, the rest made: parts of the picture are
+         * simply absent and until now nothing said so. Said once, after the
+         * game has been running long enough to have built its pipelines.
+         * Nothing is switched -- see gx_pipes_refused. */
+        static int said;
+        long made = 0, refused = 0;
+        if (!said && g_gx_presented_frames > 600 && gx_pipes_refused(&made, &refused)) {
+            char line[160];
+            said = 1;
+            fprintf(stderr, "  [VIDEO] the graphics driver refused %ld of %ld %s pipelines; "
+                            "the draws that needed them are missing from the picture\n",
+                    refused, made + refused, gx_backend_name());
+            fflush(stderr);
+            snprintf(line, sizeof line, "%s: the driver refused %ld of %ld pipelines",
+                     gx_backend_name(), refused, made + refused);
+            xbox_PresentToast("VIDEO", line,
+                              "Parts of the picture are missing. Try F1 > Video > Renderer: Direct3D 11", 14000);
+        }
+    }
     t = gx_present_trouble(why, sizeof why);
     if (getenv("NFL2K5_TEST_GX_TROUBLE") && g_gx_presented_frames > 120) {   /* tests: force a case */
         t = atoi(getenv("NFL2K5_TEST_GX_TROUBLE"));
