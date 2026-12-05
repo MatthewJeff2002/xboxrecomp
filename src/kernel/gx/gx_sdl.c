@@ -3347,6 +3347,20 @@ HRESULT gxs_IDXGISwapChain1_Present(void *s, UINT sync, UINT flags)
         }
     }
     flush(1);
+    /* The pipeline counts only went out with the 300-frame summary, so a run that
+     * ends sooner -- a bench, a player who quits at a blank screen -- never
+     * reported the one number that says whether the driver is refusing work.
+     * Say it once early, whatever happens afterwards. */
+    {
+        static int said_early;
+        if (!said_early && g_gx_presented_frames >= 60) {
+            said_early = 1;
+            fprintf(stderr, "  [GX] pipelines at frame %ld: %ld made, %ld refused, %ld failed in the background, "
+                    "%ld plainer, %ld draws waited, compiling now %ld\n", (long)g_gx_presented_frames,
+                    (long)g_gx_pipe_made, (long)g_gx_pipe_failed, (long)g_gx_pipe_async_failed,
+                    (long)g_gx_pipe_safe, (long)g_gx_pipe_skipped, (long)s_jobs_inflight);
+        }
+    }
     if (PROBE.armed) {
         PROBE.armed = 0;
         PROBE.done = 1;
