@@ -3019,6 +3019,256 @@ int gx_crash_summary(char *out, size_t n)
     return o;
 }
 
+/* ---- one frame, read back from both ends of the present path -------------
+ *
+ * A blank screen with the sound still playing is one of two different faults:
+ * either the scene target was never drawn, or the picture was drawn and then
+ * lost on its way to the swap chain. Every log we have reports the same thing
+ * in both cases -- frames presented, no errors -- so this reads the two ends
+ * back on one frame and says which it is.
+ *
+ *   RECOMP_GX_PROBE=<n>   read back the nth frame that reaches the swap chain.
+ *                         Plain "1" means frame 120: late enough that a game
+ *                         is drawing, early enough not to wait around.
+ *
+ * It costs a full GPU idle and a read-back, so it is off unless it is asked
+ * for and it runs once. The scene target is sampled down to 256x256 with a
+ * blit; the swap-chain image is copied at its own size, because a swap-chain
+ * texture carries no SAMPLER usage and so cannot be a blit source. Both are
+ * written out beside the log as .bmp, because "4% of pixels are not black" is
+ * a far weaker thing to go on than the picture itself.
+ *
+ * SDL_GPU owns the D3D12 resource states and does not publish them, so what
+ * is reported here is what it will tell us: the format it is carrying, the
+ * size, and the pixels. */
+
+typedef struct {
+    SDL_GPUTexture *t;
+    SDL_GPUTransferBuffer *tb;
+    Uint32 w, h, size;
+    SDL_GPUTextureFormat fmt;
+    const char *what;
+    char why[160];
+} GxShot;
+
+static struct { long want; int done, armed; GxShot scene, swap; } PROBE;
+
+static long probe_frame(void)
+{
+    static int read;
+    if (!read) {
+        const char *e = getenv("RECOMP_GX_PROBE");
+        read = 1;
+        if (e && *e) {
+            long v = atol(e);
+            PROBE.want = v > 1 ? v : 120;
+        }
+    }
+    return PROBE.want;
+}
+
+static const char *probe_fmt_name(SDL_GPUTextureFormat f)
+{
+    switch (f) {
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:      return "R8G8B8A8_UNORM";
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
+    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM:      return "B8G8R8A8_UNORM";
+    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB: return "B8G8R8A8_UNORM_SRGB";
+    case SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM:   return "R10G10B10A2_UNORM";
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:  return "R16G16B16A16_FLOAT";
+    default: break;
+    }
+    return "(other)";
+}
+
+/* one texel as 0-255 RGB; 0 if this build cannot decode the format */
+static int probe_texel(const uint8_t *q, SDL_GPUTextureFormat f, int *r, int *g, int *b)
+{
+    switch (f) {
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB:
+        *r = q[0]; *g = q[1]; *b = q[2]; return 1;
+    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB:
+        *r = q[2]; *g = q[1]; *b = q[0]; return 1;
+    case SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM: {
+        uint32_t v = (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+        *r = (int)((v & 0x3FF) >> 2); *g = (int)(((v >> 10) & 0x3FF) >> 2); *b = (int)(((v >> 20) & 0x3FF) >> 2);
+        return 1;
+    }
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT: {
+        int k;
+        int *o[3];
+        o[0] = r; o[1] = g; o[2] = b;
+        for (k = 0; k < 3; k++) {
+            uint16_t hv = (uint16_t)(q[k * 2] | (q[k * 2 + 1] << 8));
+            int ex = (hv >> 10) & 0x1F, ma = hv & 0x3FF;
+            float fv = ex == 0 ? (float)ma / 1024.0f / 16384.0f
+                               : (float)(ma + 1024) / 1024.0f * (float)(1 << (ex > 15 ? ex - 15 : 0))
+                                 / (float)(1 << (ex < 15 ? 15 - ex : 0));
+            if (hv & 0x8000) fv = -fv;
+            fv = fv < 0.0f ? 0.0f : fv > 1.0f ? 1.0f : fv;
+            *o[k] = (int)(fv * 255.0f + 0.5f);
+        }
+        return 1;
+    }
+    default: break;
+    }
+    return 0;
+}
+
+static void probe_bmp(const char *name, const uint8_t *px, Uint32 w, Uint32 h, SDL_GPUTextureFormat f)
+{
+    FILE *fp = fopen(name, "wb");
+    Uint32 pad = (4 - (w * 3) % 4) % 4, raw = (w * 3 + pad) * h, y, x;
+    uint8_t hd[54];
+    if (!fp) return;
+    memset(hd, 0, sizeof hd);
+    hd[0] = 'B'; hd[1] = 'M';
+    *(uint32_t *)(hd + 2) = 54 + raw;
+    *(uint32_t *)(hd + 10) = 54;
+    *(uint32_t *)(hd + 14) = 40;
+    *(int32_t *)(hd + 18) = (int32_t)w;
+    *(int32_t *)(hd + 22) = (int32_t)h;
+    *(uint16_t *)(hd + 26) = 1;
+    *(uint16_t *)(hd + 28) = 24;
+    *(uint32_t *)(hd + 34) = raw;
+    fwrite(hd, 1, sizeof hd, fp);
+    for (y = h; y-- > 0; ) {                       /* .bmp rows run bottom up */
+        for (x = 0; x < w; x++) {
+            int r = 0, g = 0, b = 0;
+            uint8_t o[3];
+            probe_texel(px + ((size_t)y * w + x) * 4, f, &r, &g, &b);
+            o[0] = (uint8_t)b; o[1] = (uint8_t)g; o[2] = (uint8_t)r;
+            fwrite(o, 1, 3, fp);
+        }
+        for (x = 0; x < pad; x++) fputc(0, fp);
+    }
+    fclose(fp);
+}
+
+static void probe_free(GxShot *sh)
+{
+    if (sh->t) SDL_ReleaseGPUTexture(G.dev, sh->t);
+    if (sh->tb) SDL_ReleaseGPUTransferBuffer(G.dev, sh->tb);
+    sh->t = NULL;
+    sh->tb = NULL;
+}
+
+/* A scratch copy of one texture, and the download that will fill it. */
+static int probe_take(SDL_GPUCommandBuffer *cb, GxShot *sh, const char *what, SDL_GPUTexture *src,
+                      Uint32 sw, Uint32 sh_, SDL_GPUTextureFormat sfmt, int scale_down)
+{
+    SDL_GPUTextureCreateInfo ci;
+    SDL_GPUTransferBufferCreateInfo ti;
+    SDL_GPUCopyPass *cp;
+    sh->what = what;
+    sh->why[0] = 0;
+    if (!src || !sw || !sh_) {
+        snprintf(sh->why, sizeof sh->why, "nothing to read (texture %p, %ux%u)", (void *)src, sw, sh_);
+        return 0;
+    }
+    /* scaled: blitting lets us sample a huge render target down to something we
+       can afford to read back. Unscaled: a plain copy, which needs the same
+       format and size, and is all a swap-chain texture will allow. */
+    sh->w = scale_down ? (sw < 256 ? sw : 256) : sw;
+    sh->h = scale_down ? (sh_ < 256 ? sh_ : 256) : sh_;
+    sh->fmt = scale_down ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM : sfmt;
+    memset(&ci, 0, sizeof ci);
+    ci.type = SDL_GPU_TEXTURETYPE_2D;
+    ci.format = sh->fmt;
+    ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    ci.width = sh->w; ci.height = sh->h;
+    ci.layer_count_or_depth = 1; ci.num_levels = 1; ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    EnterCriticalSection(&G.create_lock);
+    sh->t = SDL_CreateGPUTexture(G.dev, &ci);
+    LeaveCriticalSection(&G.create_lock);
+    if (!sh->t) { snprintf(sh->why, sizeof sh->why, "scratch texture refused: %s", SDL_GetError()); return 0; }
+    sh->size = SDL_CalculateGPUTextureFormatSize(sh->fmt, sh->w, sh->h, 1);
+    memset(&ti, 0, sizeof ti);
+    ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    ti.size = sh->size;
+    EnterCriticalSection(&G.create_lock);
+    sh->tb = SDL_CreateGPUTransferBuffer(G.dev, &ti);
+    LeaveCriticalSection(&G.create_lock);
+    if (!sh->tb) { snprintf(sh->why, sizeof sh->why, "transfer buffer refused: %s", SDL_GetError()); probe_free(sh); return 0; }
+
+    if (scale_down) {
+        SDL_GPUBlitInfo bi;
+        memset(&bi, 0, sizeof bi);
+        bi.source.texture = src; bi.source.w = sw; bi.source.h = sh_;
+        bi.destination.texture = sh->t; bi.destination.w = sh->w; bi.destination.h = sh->h;
+        bi.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        bi.filter = SDL_GPU_FILTER_LINEAR;
+        SDL_BlitGPUTexture(cb, &bi);
+    } else {
+        SDL_GPUTextureLocation a, b;
+        cp = SDL_BeginGPUCopyPass(cb);
+        if (!cp) { snprintf(sh->why, sizeof sh->why, "copy pass refused: %s", SDL_GetError()); probe_free(sh); return 0; }
+        memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+        a.texture = src;
+        b.texture = sh->t;
+        SDL_CopyGPUTextureToTexture(cp, &a, &b, sh->w, sh->h, 1, false);
+        SDL_EndGPUCopyPass(cp);
+    }
+    cp = SDL_BeginGPUCopyPass(cb);
+    if (!cp) { snprintf(sh->why, sizeof sh->why, "download pass refused: %s", SDL_GetError()); probe_free(sh); return 0; }
+    {
+        SDL_GPUTextureRegion rg;
+        SDL_GPUTextureTransferInfo ti2;
+        memset(&rg, 0, sizeof rg); memset(&ti2, 0, sizeof ti2);
+        rg.texture = sh->t; rg.w = sh->w; rg.h = sh->h; rg.d = 1;
+        ti2.transfer_buffer = sh->tb;
+        SDL_DownloadFromGPUTexture(cp, &rg, &ti2);
+    }
+    SDL_EndGPUCopyPass(cp);
+    return 1;
+}
+
+static void probe_report(GxShot *sh, long frame)
+{
+    const uint8_t *px;
+    Uint32 i, n = sh->w * sh->h, lit = 0;
+    int mx = 0, decoded = 1;
+    double sum = 0.0;
+    char name[64];
+    if (!sh->t) {
+        fprintf(stderr, "  [GX] probe %s: not read -- %s\n", sh->what, sh->why[0] ? sh->why : "no reason given");
+        return;
+    }
+    px = (const uint8_t *)SDL_MapGPUTransferBuffer(G.dev, sh->tb, false);
+    if (!px) {
+        fprintf(stderr, "  [GX] probe %s: %ux%u %s, but the read-back would not map: %s\n",
+                sh->what, sh->w, sh->h, probe_fmt_name(sh->fmt), SDL_GetError());
+        probe_free(sh);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        int r = 0, g = 0, b = 0, v;
+        if (!probe_texel(px + (size_t)i * 4, sh->fmt, &r, &g, &b)) { decoded = 0; break; }
+        v = r > g ? r : g;
+        if (b > v) v = b;
+        if (v > mx) mx = v;
+        if (v > 8) lit++;
+        sum += v;
+    }
+    if (!decoded) {
+        Uint32 nz = 0;
+        for (i = 0; i < sh->size; i++) if (px[i]) nz++;
+        fprintf(stderr, "  [GX] probe %s: %ux%u %s (%u bytes) -- this build cannot decode that format; "
+                "%u of %u bytes are not zero\n", sh->what, sh->w, sh->h, probe_fmt_name(sh->fmt), sh->size, nz, sh->size);
+    } else {
+        fprintf(stderr, "  [GX] probe %s: %ux%u %s -- %s, %u of %u texels above black (%.1f%%), "
+                "brightest %d, mean %.1f\n", sh->what, sh->w, sh->h, probe_fmt_name(sh->fmt),
+                lit ? "HAS A PICTURE" : "IS BLANK", lit, n, n ? 100.0 * lit / n : 0.0, mx, n ? sum / n : 0.0);
+        snprintf(name, sizeof name, "gx-probe-%s-%ld.bmp", sh->what, frame);
+        probe_bmp(name, px, sh->w, sh->h, sh->fmt);
+        fprintf(stderr, "  [GX] probe %s: written to %s\n", sh->what, name);
+    }
+    SDL_UnmapGPUTransferBuffer(G.dev, sh->tb);
+    probe_free(sh);
+}
+
 HRESULT gxs_IDXGISwapChain1_Present(void *s, UINT sync, UINT flags)
 {
     GxSwap *sw = (GxSwap *)s;
@@ -3086,8 +3336,27 @@ HRESULT gxs_IDXGISwapChain1_Present(void *s, UINT sync, UINT flags)
         g_gx_presented_frames++;
         frame_record(0);
         present_blit(s_cb, first->t, first->d.Width, first->d.Height, sct, w, h);
+        /* the one-frame probe: both ends, this frame, before it is presented */
+        if (probe_frame() && !PROBE.done && g_gx_presented_frames >= PROBE.want) {
+            PROBE.armed = 1;
+            fprintf(stderr, "  [GX] probe: reading back frame %ld of the present path\n",
+                    (long)g_gx_presented_frames);
+            probe_take(s_cb, &PROBE.scene, "scene", first->t, first->d.Width, first->d.Height, first->fmt, 1);
+            probe_take(s_cb, &PROBE.swap, "swapchain", sct, w, h,
+                       SDL_GetGPUSwapchainTextureFormat(G.dev, G.win), 0);
+        }
     }
     flush(1);
+    if (PROBE.armed) {
+        PROBE.armed = 0;
+        PROBE.done = 1;
+        SDL_WaitForGPUIdle(G.dev);                  /* a diagnostic, once: correctness over speed */
+        fprintf(stderr, "  [GX] probe: the scene target is what the game drew into; the swap-chain image is "
+                        "what the composite handed to Present. A picture in the first and none in the second "
+                        "puts the fault in the copy; none in either puts it before the composite.\n");
+        probe_report(&PROBE.scene, (long)g_gx_presented_frames);
+        probe_report(&PROBE.swap, (long)g_gx_presented_frames);
+    }
     if (pair) {
         LARGE_INTEGER now;
         if (!PC.thread) {
