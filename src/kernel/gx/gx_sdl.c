@@ -2789,6 +2789,123 @@ static int hdr_pipeline(SDL_GPUTextureFormat fmt)
     return 1;
 }
 
+/* ---- the final composite (2026-12-05) --------------------------------------
+ * SDL_BlitGPUTexture returns void. When it cannot build the blit pipeline for
+ * a format pair -- which is the driver's call, not ours -- it sets the SDL
+ * error and draws nothing, and the swap chain goes to the screen as it came:
+ * empty. That is a blank window with the sound still playing and the GPU all
+ * but idle, which is exactly what an RX 9070 reported on 0.8.3, and nothing
+ * in the log said so.
+ *
+ * So the back buffer can also be put on the swap chain by a shader we own: one
+ * triangle, one sample, no driver blit path involved. The blit stays the
+ * default because it is what every working machine already runs; the shader
+ * takes over for good the first time the blit sets an error, and
+ * RECOMP_GX_COMPOSITE=shader (or =blit) decides it up front instead. */
+static struct { int use, failed, told; SDL_GPUTextureFormat fmt;
+                SDL_GPUGraphicsPipeline *pipe; SDL_GPUSampler *lin; } SDR;
+
+static const char k_sdr_hlsl[] =
+    "[[vk::combinedImageSampler]][[vk::binding(0, 2)]] Texture2D Src : register(t0, space2);\n"
+    "[[vk::combinedImageSampler]][[vk::binding(0, 2)]] SamplerState Smp : register(s0, space2);\n"
+    "struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "V vs_main(uint id : SV_VertexID) {\n"
+    "  V o; float2 p = float2((id << 1) & 2, id & 2);\n"
+    "  o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = p; return o; }\n"
+    "float4 ps_main(V i) : SV_Target {\n"
+    "  return float4(Src.SampleLevel(Smp, i.uv, 0).rgb, 1.0); }\n";
+
+/* -1 forced to the blit, 1 forced to the shader, 0 the blit until it fails. */
+static int composite_choice(void)
+{
+    static int c = -2;
+    if (c == -2) {
+        const char *e = getenv("RECOMP_GX_COMPOSITE");
+        c = 0;
+        if (e && (!_stricmp(e, "shader") || !_stricmp(e, "draw"))) c = 1;
+        else if (e && !_stricmp(e, "blit")) c = -1;
+        if (c) fprintf(stderr, "  [GX] final composite forced to the %s\n", c > 0 ? "shader" : "blit");
+    }
+    return c;
+}
+
+static int sdr_pipeline(SDL_GPUTextureFormat fmt)
+{
+    ID3DBlob *code = NULL, *err = NULL;
+    GxShader *vs = NULL, *ps = NULL;
+    SDL_GPUGraphicsPipelineCreateInfo pci;
+    SDL_GPUColorTargetDescription ctd;
+    if (SDR.pipe && SDR.fmt == fmt) return 1;
+    if (SDR.failed) return 0;
+    if (SDR.pipe) { SDL_ReleaseGPUGraphicsPipeline(G.dev, SDR.pipe); SDR.pipe = NULL; }
+    if (FAILED(gx_D3DCompile(k_sdr_hlsl, sizeof k_sdr_hlsl - 1, "sdr", NULL, NULL, "vs_main", "vs_5_0", 0, 0, &code, &err)) ||
+            FAILED(make_shader(gxs_ID3D10Blob_GetBufferPointer(code), gxs_ID3D10Blob_GetBufferSize(code), 0, (void **)&vs))) {
+        fprintf(stderr, "  [GX] composite vertex shader: %s\n", err ? (const char *)gxs_ID3D10Blob_GetBufferPointer(err) : "?");
+        SDR.failed = 1;
+        return 0;
+    }
+    gxs_obj_Release(code); code = NULL;
+    if (FAILED(gx_D3DCompile(k_sdr_hlsl, sizeof k_sdr_hlsl - 1, "sdr", NULL, NULL, "ps_main", "ps_5_0", 0, 0, &code, &err)) ||
+            FAILED(make_shader(gxs_ID3D10Blob_GetBufferPointer(code), gxs_ID3D10Blob_GetBufferSize(code), 1, (void **)&ps))) {
+        fprintf(stderr, "  [GX] composite pixel shader: %s\n", err ? (const char *)gxs_ID3D10Blob_GetBufferPointer(err) : "?");
+        gxs_obj_Release(vs);
+        SDR.failed = 1;
+        return 0;
+    }
+    gxs_obj_Release(code);
+    memset(&pci, 0, sizeof pci);
+    memset(&ctd, 0, sizeof ctd);
+    ctd.format = fmt;
+    pci.vertex_shader = vs->sh; pci.fragment_shader = ps->sh;
+    pci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pci.target_info.num_color_targets = 1;
+    pci.target_info.color_target_descriptions = &ctd;
+    EnterCriticalSection(&G.create_lock);
+    SDR.pipe = SDL_CreateGPUGraphicsPipeline(G.dev, &pci);
+    if (!SDR.lin) {
+        SDL_GPUSamplerCreateInfo si;
+        memset(&si, 0, sizeof si);
+        si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
+        si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        SDR.lin = SDL_CreateGPUSampler(G.dev, &si);
+    }
+    LeaveCriticalSection(&G.create_lock);
+    gxs_obj_Release(vs); gxs_obj_Release(ps);
+    if (!SDR.pipe || !SDR.lin) {
+        fprintf(stderr, "  [GX] composite pipeline: %s\n", SDL_GetError());
+        SDR.failed = 1;
+        return 0;
+    }
+    SDR.fmt = fmt;
+    fprintf(stderr, "  [GX] final composite: shader\n");
+    return 1;
+}
+
+/* One triangle over the swap chain image, sampling the back buffer. */
+static int composite_draw(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *src, SDL_GPUTexture *dst, Uint32 w, Uint32 h)
+{
+    SDL_GPUColorTargetInfo ct;
+    SDL_GPURenderPass *rp;
+    SDL_GPUViewport vp;
+    SDL_GPUTextureSamplerBinding b;
+    if (!sdr_pipeline(SDL_GetGPUSwapchainTextureFormat(G.dev, G.win))) return 0;
+    memset(&ct, 0, sizeof ct);
+    ct.texture = dst; ct.load_op = SDL_GPU_LOADOP_DONT_CARE; ct.store_op = SDL_GPU_STOREOP_STORE;
+    rp = SDL_BeginGPURenderPass(cb, &ct, 1, NULL);
+    if (!rp) return 0;
+    memset(&vp, 0, sizeof vp);
+    vp.w = (float)w; vp.h = (float)h; vp.max_depth = 1.0f;
+    SDL_SetGPUViewport(rp, &vp);
+    SDL_BindGPUGraphicsPipeline(rp, SDR.pipe);
+    b.texture = src; b.sampler = SDR.lin;
+    SDL_BindGPUFragmentSamplers(rp, 0, &b, 1);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+    return 1;
+}
+
 /* The back buffer onto the swap chain image: a plain copy, or the HDR10 encode. */
 static void present_blit(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *src, Uint32 sw, Uint32 sh, SDL_GPUTexture *dst, Uint32 w, Uint32 h)
 {
@@ -2815,14 +2932,32 @@ static void present_blit(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *src, Uint32 s
         }
         return;
     }
+    if (composite_choice() >= 0 && (SDR.use || composite_choice() > 0)) {
+        if (composite_draw(cb, src, dst, w, h)) return;
+        SDR.use = 0;                       /* the shader is no good here either: blit below */
+    }
     {
         SDL_GPUBlitInfo bi;
+        const char *e;
         memset(&bi, 0, sizeof bi);
         bi.source.texture = src; bi.source.w = sw; bi.source.h = sh;
         bi.destination.texture = dst; bi.destination.w = w; bi.destination.h = h;
         bi.load_op = SDL_GPU_LOADOP_DONT_CARE;
         bi.filter = SDL_GPU_FILTER_LINEAR;
+        SDL_ClearError();
         SDL_BlitGPUTexture(cb, &bi);
+        /* it returns void, so its own error string is the only thing it leaves
+           behind when the driver turns the blit pipeline down */
+        e = SDL_GetError();
+        if (e && *e && composite_choice() == 0 && !SDR.failed) {
+            if (!SDR.told) {
+                SDR.told = 1;
+                fprintf(stderr, "  [GX] the blit onto the swap chain failed (%s) -- "
+                                "compositing with a shader from here on\n", e);
+            }
+            SDR.use = 1;
+            composite_draw(cb, src, dst, w, h);
+        }
     }
 }
 
