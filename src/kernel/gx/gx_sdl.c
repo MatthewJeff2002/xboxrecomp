@@ -337,6 +337,15 @@ static void gx_vk_find_unregistered_drivers(void)
  * Direct3D 12) and a pipeline for the swap chain's format. Any failure here
  * means a black screen later, so the caller falls back to Direct3D 11 with
  * the reason in the log and on screen. */
+/* RECOMP_GX_TRACE=1: see the note in gx_dxc.cpp. */
+static int gx_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RECOMP_GX_TRACE"); on = e && *e && *e != '0'; }
+    return on;
+}
+#define GX_TRACE(msg) do { if (gx_trace_on()) { fprintf(stderr, "  [GXT] %s\n", (msg)); fflush(stderr); } } while (0)
+
 static int gx_selftest(int backend, char *why, size_t n)
 {
     static const char hlsl[] =
@@ -364,6 +373,7 @@ static int gx_selftest(int backend, char *why, size_t n)
     for (i = 0; i < 2; i++) {
         GxReflect r;
         memset(&r, 0, sizeof r);
+        GX_TRACE(i ? "self-test: compiling the pixel shader" : "self-test: compiling the vertex shader");
         if (!gx_dxc_compile(hlsl, sizeof hlsl - 1, i ? "st_ps" : "st_vs", i ? "ps_6_0" : "vs_6_0", backend == 1, 0,
                             &code[i], &len[i], msg, sizeof msg, &r)) {
             snprintf(why, n, "the shader compiler failed: %.180s", msg);
@@ -378,6 +388,8 @@ static int gx_selftest(int backend, char *why, size_t n)
         ci.entrypoint = i ? "st_ps" : "st_vs";
         ci.format = backend == 1 ? SDL_GPU_SHADERFORMAT_SPIRV : SDL_GPU_SHADERFORMAT_DXIL;
         ci.stage = i ? SDL_GPU_SHADERSTAGE_FRAGMENT : SDL_GPU_SHADERSTAGE_VERTEX;
+        GX_TRACE(i ? "self-test: handing the pixel shader to the driver"
+                   : "self-test: handing the vertex shader to the driver");
         if (!(sh[i] = SDL_CreateGPUShader(G.dev, &ci))) {
             snprintf(why, n, "the driver refused a shader: %.180s", SDL_GetError());
             goto done;
@@ -398,6 +410,7 @@ static int gx_selftest(int backend, char *why, size_t n)
         pci.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
         pci.target_info.num_color_targets = 1;
         pci.target_info.color_target_descriptions = &ct;
+        GX_TRACE("self-test: building the pipeline");
         if (!(pipe = SDL_CreateGPUGraphicsPipeline(G.dev, &pci))) {
             snprintf(why, n, "the driver refused a pipeline: %.180s", SDL_GetError());
             goto done;

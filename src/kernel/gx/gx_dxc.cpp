@@ -30,23 +30,49 @@
 
 static DxcCreateInstanceProc s_create;
 static int s_tried;
+/* s_tried used to be set before the library was loaded, so a second thread
+ * arriving during the LoadLibraryExW saw "already tried" and read s_create
+ * while it was still null: it concluded there was no shader compiler and
+ * failed whatever it was building. The pixel-shader variants compile on
+ * worker threads, so two callers at once is the normal case, and the loser
+ * got a refused pipeline and dropped draws -- timing-dependent, which is how
+ * it stayed invisible on the machines it did not happen to hit. Load once,
+ * under a lock, and let everyone else wait for the answer. */
+static SRWLOCK s_load_lock = SRWLOCK_INIT;
+
+/* RECOMP_GX_TRACE=1: the start-up graphics path stops dead about one boot in
+ * twelve, with the log ending at the self-test's first line. These say which
+ * call it is sitting in. One line each, once. */
+static int gx_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RECOMP_GX_TRACE"); on = e && *e && *e != '0'; }
+    return on;
+}
+#define GXT(msg) do { if (gx_trace_on()) { fprintf(stderr, "  [GXT] %s\n", (msg)); fflush(stderr); } } while (0)
 
 static int dxc_load(void)
 {
-    if (s_tried)
-        return s_create != nullptr;
-    s_tried = 1;
-    wchar_t path[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    while (n && path[n - 1] != L'\\' && path[n - 1] != L'/') n--;
-    path[n] = 0;
-    std::wstring dll = std::wstring(path) + L"dxcompiler.dll";
-    HMODULE m = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!m) {
-        fprintf(stderr, "  [GX] dxcompiler.dll not found next to the exe; Vulkan/Direct3D 12 unavailable\n");
-        return 0;
+    GXT("dxc_load: waiting for the load lock");
+    AcquireSRWLockExclusive(&s_load_lock);
+    GXT("dxc_load: holding the load lock");
+    if (!s_tried) {
+        wchar_t path[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        while (n && path[n - 1] != L'\\' && path[n - 1] != L'/') n--;
+        path[n] = 0;
+        std::wstring dll = std::wstring(path) + L"dxcompiler.dll";
+        GXT("dxc_load: LoadLibraryExW(dxcompiler.dll)");
+        HMODULE m = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        GXT("dxc_load: LoadLibraryExW returned");
+        if (m)
+            s_create = (DxcCreateInstanceProc)GetProcAddress(m, "DxcCreateInstance");
+        else
+            fprintf(stderr, "  [GX] dxcompiler.dll not found next to the exe; Vulkan/Direct3D 12 unavailable\n");
+        s_tried = 1;                      /* last: nobody leaves before s_create is set */
     }
-    s_create = (DxcCreateInstanceProc)GetProcAddress(m, "DxcCreateInstance");
+    ReleaseSRWLockExclusive(&s_load_lock);
+    GXT("dxc_load: done");
     return s_create != nullptr;
 }
 
